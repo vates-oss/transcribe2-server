@@ -1,0 +1,7 @@
+# Secrets (API key for the transcription server)
+.env
+
+# Local test audio
+audio/
+
+__pycache__/

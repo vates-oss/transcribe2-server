@@ -147,17 +147,22 @@ request has no language, or an unsupported one, the model detects it
 
 - No timestamps or diarization in responses (`json` and `text` only).
 - Long audio: the whole file is transcribed in one pass, and GPU memory
-  grows with its length. Measured with `test_transcribe.py`, 2B model in
-  float16, French meeting, on the P100 (torch 2.14.1+cu126):
+  grows with its length. Measured with `test_transcribe.py` in float16, on a
+  French meeting, on the P100 (torch 2.14.1+cu126):
 
-  | Audio | Time | RTFx | Peak memory |
-  |---|---|---|---|
-  | 10 min | 8.1 s | 73.8 | 6.08 GiB |
-  | 30 min | 20.2 s | 88.9 | 10.08 GiB |
-  | 60 min | out of memory | | |
+  | Model | Audio | Time | RTFx | Peak memory |
+  |---|---|---|---|---|
+  | 2B | 10 min | 8.1 s | 73.8 | 6.08 GiB |
+  | 2B | 30 min | 20.2 s | 88.9 | 10.08 GiB |
+  | 2B | 60 min | out of memory | | |
+  | nano | 10 min | 3.0 s | 202.2 | 2.95 GiB |
+  | nano | 30 min | 5.9 s | 307.0 | 6.95 GiB |
+  | nano | 60 min | out of memory | | |
 
-  The model takes 4.04 GiB, plus about 0.2 GiB per minute of audio, so
-  60 minutes would need about 16 GiB, the whole card. These runs shared the
-  GPU with the server, which holds its own copy of the model. Live
-  transcription from BBB (bbb-livekit-stt) sends segments of 12 s at most,
-  so it is not affected.
+  Both models need about 0.2 GiB per minute of audio on top of their
+  weights (4.04 GiB for 2B, 0.90 GiB for nano). 60 minutes would need about
+  16 GiB with 2B and 13 GiB with nano, more than was free: these runs shared
+  the GPU with the server, which holds its own copy of the models. Nano is
+  about 3 times faster; its transcripts are less accurate but mostly
+  correct. Live transcription from BBB (bbb-livekit-stt) sends segments of
+  12 s at most, so it is not affected.

@@ -23,21 +23,26 @@ English and with automatic language detection; nano in French.
 
 - **No vLLM**: Cohere's vLLM image (OpenAI-compatible API) requires sm_70 or
   newer. Hence this custom server based on `transformers`.
-- **`transformers` from the `main` branch**: `cohere_asr_v2` is not in a
-  release yet.
+- **`transformers` 5.27.0 or newer**: first release with `cohere_asr_v2`.
 - **No native bfloat16**: the models are loaded as float16 (~4.3 GiB for
   2B, ~0.9 GiB for nano). If the output is empty or garbled, switch to
   float32 (twice the memory).
-- **PyTorch cu126 build**: cu128+ builds no longer include sm_60.
+- **PyTorch cu126 build**: cu128+ builds no longer include sm_60. torch
+  2.14.1 is the last release with a cu126 build.
 
 ## Files
 
 - `server.py`: the server (FastAPI). Its environment variables (`MODELS`,
-  `DTYPE`, `API_KEY`, `DEFAULT_LANGUAGE`...) are described at the top of the
-  file.
+  `DTYPE`, `CHUNK_BATCH_SIZE`, `API_KEY`, `DEFAULT_LANGUAGE`...) are
+  described at the top of the file.
+- `transcription.py`: model loading, audio decoding and batched
+  transcription, shared by the server and the test script.
 - `compose.yml`: deployment on GPU 0, port 8010.
-- `Dockerfile`: Python 3.11, PyTorch cu126, `transformers` main. Runs the
+- `Dockerfile`: Python 3.11, ffmpeg and the pinned Python packages. Runs the
   server by default.
+- `requirements.in`: direct Python dependencies, pinned.
+- `requirements.txt`: every Python package with its exact version and hashes,
+  generated from `requirements.in` (see Dependencies).
 - `test_transcribe.py`: tests a model alone on an audio file.
 
 ## Installation
@@ -64,7 +69,7 @@ docker run --rm --gpus '"device=0"' \
   transcribe2 python test_transcribe.py /audio/test.wav float16 fr
 ```
 
-Arguments: `<audio> [float16|float32] [language|auto] [full|nano|<repo>]`.
+Arguments: `<audio> [float16|float32] [language|auto] [full|nano|<repo>] [chunk_batch_size]`.
 
 - Model: `full` (2B, default), `nano`, or any Hugging Face repo id. Add
   `nano` after the language to test the nano model, e.g.
@@ -72,6 +77,8 @@ Arguments: `<audio> [float16|float32] [language|auto] [full|nano|<repo>]`.
 - Language: one of `ar de el en es fr it ja ko nl pl pt vi zh`.
 - `auto`: automatic detection. The model does not return the detected
   language, only the text.
+- `chunk_batch_size`: number of 35 s chunks transcribed at once (default 16),
+  see Long audio.
 
 To get test audio:
 
@@ -147,7 +154,8 @@ request has no language, or an unsupported one, the model detects it
 ## Performance on the P100
 
 Measured with `test_transcribe.py` in float16, on a French meeting
-(torch 2.14.1+cu126). The whole file is transcribed in one pass.
+(torch 2.14.1+cu126), before batching (see Long audio): the whole file was
+transcribed in one pass.
 
 | Model | Audio | Time | RTFx | Peak memory |
 |---|---|---|---|---|
@@ -177,8 +185,8 @@ Measured with `test_transcribe.py` in float16, on a French meeting
   30 s.
 - **OpenWebUI dictation**: short clips, either model works; 2B is more
   accurate.
-- **Full recordings**: neither model fits a one-hour file in one pass (see
-  Limitations).
+- **Full recordings**: batching should make any length fit (see Long audio),
+  to be measured on the P100; nano is about 3 times faster.
 
 ## Use from bbb-livekit-stt
 
@@ -203,9 +211,44 @@ OPENAI_STT_MODEL=cohere-transcribe-2.0
   their language in BBB.
 - The BBB VM must be able to reach port 8010 of the GPU server.
 
+## Long audio
+
+The processor splits audio longer than 35 s into chunks of at most 35 s,
+each cut at the quietest 100 ms of its last 5 s, so words are not cut in
+the middle. By default `generate` would run on all chunks at once, which is
+why memory grew with the audio length in the measurements above.
+
+`transcription.py` runs the chunks in batches of `CHUNK_BATCH_SIZE` (default
+16, about 9 minutes of audio), then decodes all of them together, so the text
+is the same as in one pass. Memory then depends on the batch size, not on the
+audio length: about 0.2 GiB per minute of a batch, so about 2 GiB on top of
+the weights with 16 chunks. A smaller batch uses less memory and can be a bit
+slower.
+
+Checked on CPU with nano, torch 2.14.1 and transformers 5.27.0: same text
+with batches of 1, 2 and all of the 7 chunks of a 203 s file. Not measured
+on the P100 yet.
+
+## Dependencies
+
+Every version is pinned so that a rebuild gives the same image: the
+`python:3.11.18-slim-trixie` base image, and all Python packages with their
+hashes in `requirements.txt`. torch comes from the PyTorch cu126 index, the
+rest from PyPI.
+
+To upgrade, edit the versions in `requirements.in`, then regenerate
+`requirements.txt` with [uv](https://docs.astral.sh/uv/) and rebuild:
+
+```bash
+uv pip compile requirements.in -o requirements.txt \
+  --python-version 3.11 --python-platform x86_64-manylinux_2_28 \
+  --index https://download.pytorch.org/whl/cu126 \
+  --generate-hashes --emit-index-url --no-header
+```
+
+torch must stay on a release with a cu126 build: newer CUDA builds no longer
+support the P100.
+
 ## Limitations
 
 - No timestamps or diarization in responses (`json` and `text` only).
-- Long audio: a one-hour file runs out of GPU memory in one request (see
-  Performance on the P100). Transcribing full recordings would need the
-  server to split long files into chunks of a few minutes; not done yet.

@@ -1,0 +1,9 @@
+# Direct dependencies. requirements.txt is generated from this file, see README.
+# torch 2.14.1 is the last release with a CUDA 12.6 build, which still supports
+# the Tesla P100 (sm_60).
+torch==2.14.1
+# First release with cohere_asr_v2 (Cohere Transcribe 2.0).
+transformers==5.27.0
+fastapi==0.166.0
+uvicorn==0.56.0
+python-multipart==0.0.34

@@ -154,27 +154,29 @@ request has no language, or an unsupported one, the model detects it
 ## Performance on the P100
 
 Measured with `test_transcribe.py` in float16, on a French meeting
-(torch 2.14.1+cu126), before batching (see Long audio): the whole file was
-transcribed in one pass.
+(torch 2.14.1+cu126). "One pass" runs were made before batching (see Long
+audio), with all chunks on the GPU at once. The longest file is the whole
+meeting, 46 min (2752 s).
 
-| Model | Audio | Time | RTFx | Peak memory |
-|---|---|---|---|---|
-| 2B | 10 min | 8.1 s | 73.8 | 6.08 GiB |
-| 2B | 30 min | 20.2 s | 88.9 | 10.08 GiB |
-| 2B | 60 min | out of memory | | |
-| nano | 10 min | 3.0 s | 202.2 | 2.95 GiB |
-| nano | 30 min | 5.9 s | 307.0 | 6.95 GiB |
-| nano | 60 min | out of memory | | |
+| Model | Audio | Batching | Time | RTFx | Peak memory |
+|---|---|---|---|---|---|
+| 2B | 10 min | one pass | 8.1 s | 73.8 | 6.08 GiB |
+| 2B | 30 min | one pass | 20.2 s | 88.9 | 10.08 GiB |
+| 2B | 46 min | one pass | out of memory | | |
+| 2B | 46 min | 16 chunks | 40.8 s | 67.5 | 5.78 GiB |
+| nano | 10 min | one pass | 3.0 s | 202.2 | 2.95 GiB |
+| nano | 30 min | one pass | 5.9 s | 307.0 | 6.95 GiB |
+| nano | 46 min | one pass | out of memory | | |
 
-- **Speed**: nano is about 3 times faster than 2B on the P100.
+- **Speed**: nano is about 3 times faster than 2B on the P100. Batching
+  costs a little speed (RTFx 67.5 against 74 to 89 in one pass).
 - **Accuracy**: nano transcripts are less accurate than 2B ones, but mostly
   correct.
-- **Memory**: both models need about 0.2 GiB per minute of audio on top of
-  their weights (4.04 GiB for 2B, 0.90 GiB for nano). Memory depends on the
-  audio length, not on the model size, so nano does not make long files
-  fit. 60 minutes would need about 16 GiB with 2B and 13 GiB with nano,
-  more than was free: the server (both models, ~5 GiB) and other services also use
-  the GPU.
+- **Memory**: in one pass, both models needed about 0.2 GiB per minute of
+  audio on top of their weights (4.04 GiB for 2B, 0.90 GiB for nano), so
+  long files ran out of memory, nano included. With batches of 16 chunks,
+  memory no longer depends on the audio length: 1.74 GiB on top of the
+  weights for 2B.
 
 ### Choosing a model
 
@@ -185,8 +187,8 @@ transcribed in one pass.
   30 s.
 - **OpenWebUI dictation**: short clips, either model works; 2B is more
   accurate.
-- **Full recordings**: batching should make any length fit (see Long audio),
-  to be measured on the P100; nano is about 3 times faster.
+- **Full recordings**: with batching, any length fits (46 min measured,
+  see Long audio); nano is about 3 times faster.
 
 ## Use from bbb-livekit-stt
 
@@ -226,8 +228,10 @@ the weights with 16 chunks. A smaller batch uses less memory and can be a bit
 slower.
 
 Checked on CPU with nano, torch 2.14.1 and transformers 5.27.0: same text
-with batches of 1, 2 and all of the 7 chunks of a 203 s file. Not measured
-on the P100 yet.
+with batches of 1, 2 and all of the 7 chunks of a 203 s file. On the P100
+with 2B, the 46 min meeting that ran out of memory in one pass is
+transcribed in batches of 16 chunks with a peak of 5.78 GiB (see Performance
+on the P100), and its first 10 minutes match the one-pass transcript.
 
 ## Dependencies
 

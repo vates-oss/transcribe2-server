@@ -146,7 +146,18 @@ request has no language, or an unsupported one, the model detects it
 ## Limitations
 
 - No timestamps or diarization in responses (`json` and `text` only).
-- Long audio: with the 2B model in float16, 10 and 30 minute files
-  transcribe in one request, a 60 minute file runs out of GPU memory. Live
+- Long audio: the whole file is transcribed in one pass, and GPU memory
+  grows with its length. Measured with `test_transcribe.py`, 2B model in
+  float16, French meeting, on the P100 (torch 2.14.1+cu126):
+
+  | Audio | Time | RTFx | Peak memory |
+  |---|---|---|---|
+  | 10 min | 8.1 s | 73.8 | 6.08 GiB |
+  | 30 min | 20.2 s | 88.9 | 10.08 GiB |
+  | 60 min | out of memory | | |
+
+  The model takes 4.04 GiB, plus about 0.2 GiB per minute of audio, so
+  60 minutes would need about 16 GiB, the whole card. These runs shared the
+  GPU with the server, which holds its own copy of the model. Live
   transcription from BBB (bbb-livekit-stt) sends segments of 12 s at most,
   so it is not affected.

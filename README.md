@@ -12,11 +12,12 @@ Both models are loaded at startup; the request's `model` field picks one:
 | `cohere-transcribe-2.0` (default) | [CohereLabs/cohere-transcribe-2.0](https://huggingface.co/CohereLabs/cohere-transcribe-2.0) | 2B | ~4.3 GB | 2.73 |
 | `cohere-transcribe-2.0-nano` | [CohereLabs/cohere-transcribe-2.0-nano](https://huggingface.co/CohereLabs/cohere-transcribe-2.0-nano) | 450M | ~0.9 GB | 4.31 |
 
-\* Figures reported by Cohere on the model cards. Nano is about twice as fast
-but less accurate, especially when speakers switch languages.
+\* Figures reported by Cohere on the model cards. Nano is less accurate,
+especially when speakers switch languages, and about 3 times faster on the
+P100 (see Performance on the P100).
 
-Developed and tested on a Tesla P100 16 GiB GPU, port 8010. Validated in French, in English and with
-automatic language detection (float16, 2B model).
+Developed and tested on a Tesla P100 16 GiB GPU, port 8010. Validated in float16: 2B in French, in
+English and with automatic language detection; nano in French.
 
 ## Tesla P100 constraints (sm_60)
 
@@ -143,26 +144,68 @@ others wait. If the
 request has no language, or an unsupported one, the model detects it
 (`DEFAULT_LANGUAGE=auto`). `fr-FR` is accepted as `fr`.
 
+## Performance on the P100
+
+Measured with `test_transcribe.py` in float16, on a French meeting
+(torch 2.14.1+cu126). The whole file is transcribed in one pass.
+
+| Model | Audio | Time | RTFx | Peak memory |
+|---|---|---|---|---|
+| 2B | 10 min | 8.1 s | 73.8 | 6.08 GiB |
+| 2B | 30 min | 20.2 s | 88.9 | 10.08 GiB |
+| 2B | 60 min | out of memory | | |
+| nano | 10 min | 3.0 s | 202.2 | 2.95 GiB |
+| nano | 30 min | 5.9 s | 307.0 | 6.95 GiB |
+| nano | 60 min | out of memory | | |
+
+- **Speed**: nano is about 3 times faster than 2B on the P100.
+- **Accuracy**: nano transcripts are less accurate than 2B ones, but mostly
+  correct.
+- **Memory**: both models need about 0.2 GiB per minute of audio on top of
+  their weights (4.04 GiB for 2B, 0.90 GiB for nano). Memory depends on the
+  audio length, not on the model size, so nano does not make long files
+  fit. 60 minutes would need about 16 GiB with 2B and 13 GiB with nano,
+  more than was free: the server (both models, ~5 GiB) and other services also use
+  the GPU.
+
+### Choosing a model
+
+- **Live transcription from BBB**: both models fit, since bbb-livekit-stt
+  sends segments of 12 s at most. 2B is more accurate and the default.
+  Nano is worth it if many participants speak at the same time: the server
+  handles one request at a time, and bbb-livekit-stt drops a request after
+  30 s.
+- **OpenWebUI dictation**: short clips, either model works; 2B is more
+  accurate.
+- **Full recordings**: neither model fits a one-hour file in one pass (see
+  Limitations).
+
+## Use from bbb-livekit-stt
+
+Not tested yet. In the `.env` of
+[bbb-livekit-stt](https://github.com/bigbluebutton/bbb-livekit-stt):
+
+```
+STT_PROVIDER=openai
+OPENAI_BASE_URL=http://<server IP>:8010
+OPENAI_API_KEY=<API_KEY from .env>
+OPENAI_STT_MODEL=cohere-transcribe-2.0
+```
+
+- No `/v1` at the end of `OPENAI_BASE_URL`: bbb-livekit-stt appends
+  `/v1/audio/transcriptions` itself, unlike OpenWebUI.
+- Use `cohere-transcribe-2.0-nano` as `OPENAI_STT_MODEL` for nano.
+- Each participant's microphone is transcribed separately, so transcripts
+  are attributed to users without diarization. Several people on one
+  microphone end up attributed to one user.
+- bbb-livekit-stt discards transcripts when the language is `auto`, because
+  this server does not return the detected language: participants must pick
+  their language in BBB.
+- The BBB VM must be able to reach port 8010 of the GPU server.
+
 ## Limitations
 
 - No timestamps or diarization in responses (`json` and `text` only).
-- Long audio: the whole file is transcribed in one pass, and GPU memory
-  grows with its length. Measured with `test_transcribe.py` in float16, on a
-  French meeting, on the P100 (torch 2.14.1+cu126):
-
-  | Model | Audio | Time | RTFx | Peak memory |
-  |---|---|---|---|---|
-  | 2B | 10 min | 8.1 s | 73.8 | 6.08 GiB |
-  | 2B | 30 min | 20.2 s | 88.9 | 10.08 GiB |
-  | 2B | 60 min | out of memory | | |
-  | nano | 10 min | 3.0 s | 202.2 | 2.95 GiB |
-  | nano | 30 min | 5.9 s | 307.0 | 6.95 GiB |
-  | nano | 60 min | out of memory | | |
-
-  Both models need about 0.2 GiB per minute of audio on top of their
-  weights (4.04 GiB for 2B, 0.90 GiB for nano). 60 minutes would need about
-  16 GiB with 2B and 13 GiB with nano, more than was free: these runs shared
-  the GPU with the server, which holds its own copy of the models. Nano is
-  about 3 times faster; its transcripts are less accurate but mostly
-  correct. Live transcription from BBB (bbb-livekit-stt) sends segments of
-  12 s at most, so it is not affected.
+- Long audio: a one-hour file runs out of GPU memory in one request (see
+  Performance on the P100). Transcribing full recordings would need the
+  server to split long files into chunks of a few minutes; not done yet.

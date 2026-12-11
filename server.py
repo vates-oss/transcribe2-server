@@ -2,7 +2,8 @@
 
 Exposes POST /v1/audio/transcriptions (multipart: file, model, language,
 response_format) and GET /v1/models, as expected by OpenWebUI and OpenAI
-clients. All models are loaded at startup; the request's "model" field picks
+clients. response_format is json, text, or verbose_json for segments with
+timestamps, split on silences. All models are loaded at startup; the request's "model" field picks
 one. Only one request runs on the GPU at a time.
 
 Environment variables:
@@ -34,7 +35,7 @@ import torch
 from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, UploadFile
 from fastapi.responses import PlainTextResponse
 
-from transcription import SAMPLING_RATE, SUPPORTED_LANGUAGES, load_audio, load_model, transcribe
+from transcription import SAMPLING_RATE, SUPPORTED_LANGUAGES, load_audio, load_model, transcribe, transcribe_segments
 
 MODEL_IDS = [
     m.strip()
@@ -106,8 +107,8 @@ def transcriptions(
     language: str | None = Form(None),
     response_format: str = Form("json"),
 ):
-    if response_format not in ("json", "text"):
-        raise HTTPException(status_code=400, detail="Supported response_format values: json, text")
+    if response_format not in ("json", "text", "verbose_json"):
+        raise HTTPException(status_code=400, detail="Supported response_format values: json, text, verbose_json")
     model_name = model_name or DEFAULT_MODEL
     if model_name not in models:
         raise HTTPException(status_code=404, detail=f"Unknown model {model_name!r}, available: {', '.join(models)}")
@@ -127,20 +128,34 @@ def transcriptions(
     t0 = time.time()
     with gpu_lock:
         try:
-            text = transcribe(processor, model, audio, lang, CHUNK_BATCH_SIZE)
+            if response_format == "verbose_json":
+                segments = transcribe_segments(processor, model, audio, lang, CHUNK_BATCH_SIZE)
+            else:
+                text = transcribe(processor, model, audio, lang, CHUNK_BATCH_SIZE)
         except torch.cuda.OutOfMemoryError:
             torch.cuda.empty_cache()
             raise HTTPException(status_code=503, detail="Not enough GPU memory for this audio")
     elapsed = time.time() - t0
 
     log.info(
-        "Transcribed %.1f s of audio with %s (language %s%s) in %.1f s",
+        "Transcribed %.1f s of audio with %s (language %s%s%s) in %.1f s",
         duration,
         model_name,
         lang or "auto",
         f", requested {language or 'none'}" if FORCE_LANGUAGE else "",
+        f", {len(segments)} segments" if response_format == "verbose_json" else "",
         elapsed,
     )
+    if response_format == "verbose_json":
+        # The fields of OpenAI's verbose_json that this model can fill. "language" is the code
+        # used, or null when the model detected it: it does not report which language it found.
+        return {
+            "task": "transcribe",
+            "language": lang,
+            "duration": round(duration, 2),
+            "text": " ".join(segment["text"] for segment in segments),
+            "segments": [{"id": index, **segment} for index, segment in enumerate(segments)],
+        }
     if response_format == "text":
         return PlainTextResponse(text)
     return {"text": text}

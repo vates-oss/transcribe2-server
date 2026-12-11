@@ -138,8 +138,9 @@ it holds the key configured in OpenWebUI.
 ## API
 
 - `POST /v1/audio/transcriptions`: multipart with `file` (any format ffmpeg
-  can read), `model`, `language` (optional), `response_format` (`json` or
-  `text`). Returns `{"text": "..."}`.
+  can read), `model`, `language` (optional), `response_format` (`json`,
+  `text` or `verbose_json`). Returns `{"text": "..."}`, or segments with
+  timestamps for `verbose_json` (see below).
 - `GET /v1/models`: lists the loaded models.
 - `GET /health`: no authentication.
 
@@ -159,6 +160,38 @@ for every client including OpenWebUI. Set it in `.env`, then run
   the client asks for one. The log then shows both, e.g.
   `(language auto, requested fr)`.
 - `FORCE_LANGUAGE=fr`: always French.
+
+### Timestamps (`verbose_json`)
+
+With `response_format=verbose_json`, the audio is split on silences into
+segments of at most 30 s, which are transcribed in batches:
+
+```json
+{
+  "task": "transcribe",
+  "language": "fr",
+  "duration": 30.0,
+  "text": "...",
+  "segments": [
+    {"id": 0, "start": 0.0, "end": 5.25, "text": "..."},
+    {"id": 1, "start": 14.85, "end": 29.94, "text": "..."}
+  ]
+}
+```
+
+- `start` and `end` are in seconds from the beginning of the file. Gaps in
+  the file's timestamps, as in BBB's per-microphone WebRTC recordings while a
+  microphone sends nothing, count as silence, so times match the recording.
+- `language` is the code used, or `null` when the model detected it: the
+  model does not report the language it found.
+- Only `id`, `start`, `end` and `text` of OpenAI's segment fields are filled.
+- Splitting is energy-based: a frame of 30 ms is speech when it is 15 dB above
+  the noise floor and above -45 dBFS. Pauses of 0.6 s or more end a segment.
+  It suits microphone tracks, which browsers' noise suppression keeps quiet
+  between words, better than noisy mixed recordings.
+- Segments are transcribed without the context of their neighbours, so the
+  joined text can differ slightly from `json` (punctuation at segment
+  boundaries).
 
 ## Performance on the P100
 
@@ -282,4 +315,6 @@ support the P100.
 
 ## Limitations
 
-- No timestamps or diarization in responses (`json` and `text` only).
+- No diarization: `verbose_json` timestamps segments, not speakers. In BBB,
+  transcribe each participant's microphone track separately instead.
+- Timestamps are per segment, not per word.

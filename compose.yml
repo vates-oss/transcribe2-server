@@ -9,6 +9,9 @@ services:
       DTYPE: float16
       CHUNK_BATCH_SIZE: 16
       DEFAULT_LANGUAGE: auto
+      # Unset by default: the request's language is used. Set to auto in .env
+      # to always let the model detect the language.
+      FORCE_LANGUAGE: ${FORCE_LANGUAGE:-}
       API_KEY: ${API_KEY:?Set API_KEY in .env}
     volumes:
       - hf-cache:/root/.cache/huggingface

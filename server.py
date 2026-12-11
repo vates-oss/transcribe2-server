@@ -15,6 +15,11 @@ Environment variables:
   CHUNK_BATCH_SIZE   chunks of 35 s transcribed at once (default 16, about
                      9 minutes of audio); caps GPU memory on long audio
   DEFAULT_LANGUAGE   language code, or "auto" (default), used when the request has none
+  FORCE_LANGUAGE     if set, language code or "auto" used for every request,
+                     whatever language it asks for (default unset). "auto"
+                     lets the model detect the language even when a client,
+                     such as bbb-livekit-stt with a forced BBB locale, always
+                     sends one.
   API_KEY            if set, requires "Authorization: Bearer <API_KEY>"
 """
 import logging
@@ -41,6 +46,11 @@ MODEL_IDS = [
 DTYPE = getattr(torch, os.environ.get("DTYPE", "float16"))
 CHUNK_BATCH_SIZE = int(os.environ.get("CHUNK_BATCH_SIZE", "16"))
 DEFAULT_LANGUAGE = os.environ.get("DEFAULT_LANGUAGE", "auto")
+FORCE_LANGUAGE = os.environ.get("FORCE_LANGUAGE", "").strip().lower() or None
+if FORCE_LANGUAGE and FORCE_LANGUAGE != "auto" and FORCE_LANGUAGE not in SUPPORTED_LANGUAGES:
+    raise SystemExit(
+        f"FORCE_LANGUAGE={FORCE_LANGUAGE!r} is not 'auto' or one of: {' '.join(sorted(SUPPORTED_LANGUAGES))}"
+    )
 API_KEY = os.environ.get("API_KEY") or None
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
@@ -58,6 +68,8 @@ log.info(
     torch.cuda.memory_allocated() / 2**30,
     CHUNK_BATCH_SIZE,
 )
+if FORCE_LANGUAGE:
+    log.info("Language forced to %s for every request", FORCE_LANGUAGE)
 
 gpu_lock = threading.Lock()
 app = FastAPI(title="Cohere Transcribe 2.0")
@@ -100,7 +112,7 @@ def transcriptions(
     if model_name not in models:
         raise HTTPException(status_code=404, detail=f"Unknown model {model_name!r}, available: {', '.join(models)}")
 
-    lang = resolve_language(language)
+    lang = resolve_language(FORCE_LANGUAGE or language)
     with tempfile.TemporaryDirectory() as tmp:
         src = os.path.join(tmp, "input")
         with open(src, "wb") as f:
@@ -122,7 +134,12 @@ def transcriptions(
     elapsed = time.time() - t0
 
     log.info(
-        "Transcribed %.1f s of audio with %s (language %s) in %.1f s", duration, model_name, lang or "auto", elapsed
+        "Transcribed %.1f s of audio with %s (language %s%s) in %.1f s",
+        duration,
+        model_name,
+        lang or "auto",
+        f", requested {language or 'none'}" if FORCE_LANGUAGE else "",
+        elapsed,
     )
     if response_format == "text":
         return PlainTextResponse(text)

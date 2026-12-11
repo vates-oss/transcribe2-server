@@ -151,6 +151,15 @@ others wait. If the
 request has no language, or an unsupported one, the model detects it
 (`DEFAULT_LANGUAGE=auto`). `fr-FR` is accepted as `fr`.
 
+`FORCE_LANGUAGE` (unset by default) overrides the language of every request,
+for every client including OpenWebUI. Set it in `.env`, then run
+`docker compose up -d`:
+
+- `FORCE_LANGUAGE=auto`: the model always detects the language, even when
+  the client asks for one. The log then shows both, e.g.
+  `(language auto, requested fr)`.
+- `FORCE_LANGUAGE=fr`: always French.
+
 ## Performance on the P100
 
 Measured with `test_transcribe.py` in float16, on a French meeting
@@ -192,7 +201,7 @@ meeting, 46 min (2752 s).
 
 ## Use from bbb-livekit-stt
 
-Not tested yet. In the `.env` of
+Tested on BBB 3.0.43 with bbb-livekit-stt v0.6.0. In the `.env` of
 [bbb-livekit-stt](https://github.com/bigbluebutton/bbb-livekit-stt):
 
 ```
@@ -208,9 +217,27 @@ OPENAI_STT_MODEL=cohere-transcribe-2.0
 - Each participant's microphone is transcribed separately, so transcripts
   are attributed to users without diarization. Several people on one
   microphone end up attributed to one user.
-- bbb-livekit-stt discards transcripts when the language is `auto`, because
-  this server does not return the detected language: participants must pick
-  their language in BBB.
+- bbb-livekit-stt discards transcripts when the participant's language is
+  `auto`: its OpenAI provider reads only the text of the response, and the
+  model does not report the language it detects anyway. To keep automatic
+  detection, force the BBB locale and let this server ignore it, in
+  `/etc/bigbluebutton/bbb-html5.yml`:
+
+  ```yaml
+  public:
+    app:
+      audioCaptions:
+        enabled: true
+        provider: gladia   # server-side transcription, done by bbb-livekit-stt
+        language:
+          forceLocale: true
+          locale: fr-FR
+  ```
+
+  and `FORCE_LANGUAGE=auto` in this server's `.env`. Transcripts are then in
+  the language spoken, but all labelled `fr-FR` in BBB. Detection is less
+  reliable on very short utterances: for meetings in French only, leave
+  `FORCE_LANGUAGE` unset so that `fr` is used.
 - The BBB VM must be able to reach port 8010 of the GPU server.
 
 ## Long audio

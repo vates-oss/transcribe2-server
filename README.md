@@ -117,7 +117,9 @@ curl -sS http://localhost:8010/v1/audio/transcriptions \
 - STT Model: `cohere-transcribe-2.0`, or `cohere-transcribe-2.0-nano`
 
 This setting applies to all OpenWebUI users and replaces the previous STT
-engine.
+engine. To go through LiteLLM instead (see Behind LiteLLM), use
+the gateway's URL and a LiteLLM key
+allowed to use the model.
 
 ## Updating
 
@@ -232,6 +234,27 @@ meeting, 46 min (2752 s).
 - **Full recordings**: with batching, any length fits (46 min measured,
   see Long audio); nano is about 3 times faster.
 
+## Behind LiteLLM
+
+The server can also be reached through a LiteLLM gateway, which is the recommended entry point for
+clients: one URL, one virtual key per client, usage tracking. The models are
+declared in the LiteLLM configuration
+(`cohere-transcribe-2.0` and `cohere-transcribe-2.0-nano`, mode
+`audio_transcription`, timeout 600 s), with this server's `API_KEY` in its
+environment as `TRANSCRIBE2_API_KEY`.
+
+- Tested: `response_format=verbose_json` goes through LiteLLM unchanged
+  (segments with `start` and `end`), and so do `language` and BBB's `.webm`
+  tracks.
+- Access is granted in LiteLLM's admin UI (`/ui`, admin role needed): add the
+  models to the team, then to the virtual keys with a restricted model list.
+  The auth cache can keep the old lists for 5 minutes.
+- Clients then use the gateway's URL with their
+  LiteLLM key instead of `API_KEY`.
+- This server still runs one request at a time: a long file sent by anyone
+  delays the others, including live BBB captions, whose client gives up after
+  30 s. Rate limits on the LiteLLM teams keep that in check.
+
 ## Use from bbb-livekit-stt
 
 Tested on BBB 3.0.43 with bbb-livekit-stt v0.6.0. In the `.env` of
@@ -239,8 +262,8 @@ Tested on BBB 3.0.43 with bbb-livekit-stt v0.6.0. In the `.env` of
 
 ```
 STT_PROVIDER=openai
-OPENAI_BASE_URL=http://<server IP>:8010
-OPENAI_API_KEY=<API_KEY from .env>
+OPENAI_BASE_URL=https://<LiteLLM gateway>   # or http://<server IP>:8010
+OPENAI_API_KEY=<LiteLLM key of this BBB>       # or API_KEY from .env
 OPENAI_STT_MODEL=cohere-transcribe-2.0
 ```
 
@@ -271,7 +294,8 @@ OPENAI_STT_MODEL=cohere-transcribe-2.0
   the language spoken, but all labelled `fr-FR` in BBB. Detection is less
   reliable on very short utterances: for meetings in French only, leave
   `FORCE_LANGUAGE` unset so that `fr` is used.
-- The BBB VM must be able to reach port 8010 of the GPU server.
+- The BBB VM must be able to reach LiteLLM, or port 8010 of the GPU server
+  for direct access.
 
 ## Long audio
 

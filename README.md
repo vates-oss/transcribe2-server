@@ -119,7 +119,8 @@ curl -sS http://localhost:8010/v1/audio/transcriptions \
 This setting applies to all OpenWebUI users and replaces the previous STT
 engine. To go through LiteLLM instead (see Behind LiteLLM), use
 the gateway's URL and a LiteLLM key
-allowed to use the model.
+allowed to use the model, preferably a key dedicated to dictation rather than
+the one OpenWebUI uses for chat models.
 
 ## Updating
 

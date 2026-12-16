@@ -211,6 +211,8 @@ meeting, 46 min (2752 s).
 | 2B | 30 min | one pass | 20.2 s | 88.9 | 10.08 GiB |
 | 2B | 46 min | one pass | out of memory | | |
 | 2B | 46 min | 16 chunks | 40.8 s | 67.5 | 5.78 GiB |
+| 2B | 46 min | 4 chunks | 60.5 s | 45.5 | 4.48 GiB |
+| 2B | 46 min | 1 chunk | 93.5 s | 29.4 | 4.16 GiB |
 | nano | 10 min | one pass | 3.0 s | 202.2 | 2.95 GiB |
 | nano | 30 min | one pass | 5.9 s | 307.0 | 6.95 GiB |
 | nano | 46 min | one pass | out of memory | | |
@@ -330,8 +332,8 @@ and the GPU lock (`priority_lock.py`) is taken per batch, not per request:
   Short requests go before long ones, in order of arrival.
 - A long request takes the lock again for each batch of `CHUNK_BATCH_SIZE`
   chunks, behind the requests already waiting. A short request therefore
-  waits at most one batch: about 2 s with 4 chunks on the P100 with 2B
-  (RTFx about 70), instead of the whole file (41 s for the 46 min meeting).
+  waits at most one batch: about 3 s with 4 chunks on the P100 with 2B,
+  instead of the whole file (1 min for the 46 min meeting).
   Two long requests take turns batch by batch.
 - Decoding the audio and preparing the features run outside the lock, and a
   waiting request holds no GPU memory.
@@ -340,9 +342,20 @@ and the GPU lock (`priority_lock.py`) is taken per batch, not per request:
 
 Checked on CPU with nano: an 8 s request sent while a 203 s `verbose_json`
 request was running waited 1.1 s (one batch) and answered in 2.0 s, instead
-of waiting for the whole long request (16 s). The cost of batches of 4
-instead of 16 on long files has not been measured on the P100 yet: run
-`test_transcribe.py` with both sizes on a long file.
+of waiting for the whole long request (16 s).
+
+Batch size on the P100 with 2B, on the 46 min meeting (79 chunks, see
+Performance on the P100): smaller batches make long files slower, but cut
+the wait of short requests.
+
+| Chunks per batch | Whole file | One batch (short requests wait at most) |
+|---|---|---|
+| 16 | 40.8 s | about 8 s |
+| 4 (default) | 60.5 s | about 3 s |
+| 1 | 93.5 s | about 1.2 s |
+
+Long files run in the background (recordings, uploads), so 4 keeps live
+captions close to real time for about 50 % more time on long files.
 
 ## Dependencies
 

@@ -17,7 +17,7 @@ Environment variables:
                      when a request has no "model" field.
   DTYPE              float16 (default, the P100 has no bfloat16) or float32
   CHUNK_BATCH_SIZE   chunks of 35 s transcribed at once (default 4, about
-                     2 minutes of audio, about 2 s on the P100 with the 2B
+                     2 minutes of audio, about 3 s on the P100 with the 2B
                      model); caps GPU memory on long audio, and how long a
                      short request can wait behind a long one
   PRIORITY_SECONDS   requests with at most this much audio go first

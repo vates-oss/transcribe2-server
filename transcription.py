@@ -9,8 +9,13 @@ memory, then decodes them together as the processor would.
 `transcribe_segments` gives timestamps instead: it splits the audio on silences
 into segments of at most 30 s, transcribes them in batches, and returns each
 segment's start, end and text.
+
+Both take an optional `gpu` argument: a function returning a context manager,
+entered around each batch. The server passes one that holds its GPU lock, so
+that other requests can run between the batches of a long one.
 """
 import subprocess
+from contextlib import nullcontext
 
 import numpy as np
 import torch
@@ -52,16 +57,18 @@ def load_audio(path: str) -> np.ndarray:
     return np.frombuffer(result.stdout, dtype=np.float32)
 
 
-def transcribe(processor, model, audio: np.ndarray, language: str | None, chunk_batch_size: int) -> str:
+def transcribe(
+    processor, model, audio: np.ndarray, language: str | None, chunk_batch_size: int, gpu=nullcontext
+) -> str:
     """Transcribe 16 kHz mono samples, running at most `chunk_batch_size` chunks of 35 s at a time.
 
     `language=None` lets the model detect the language.
     """
-    return transcribe_batch(processor, model, [audio], language, chunk_batch_size)[0]
+    return transcribe_batch(processor, model, [audio], language, chunk_batch_size, gpu)[0]
 
 
 def transcribe_batch(
-    processor, model, audios: list[np.ndarray], language: str | None, chunk_batch_size: int
+    processor, model, audios: list[np.ndarray], language: str | None, chunk_batch_size: int, gpu=nullcontext
 ) -> list[str]:
     """Transcribe several audios, one text each, running at most `chunk_batch_size` chunks at a time."""
     inputs = processor.apply_transcription_request(audios, language=language)
@@ -76,14 +83,16 @@ def transcribe_batch(
 
     outputs = []
     for start in range(0, num_chunks, chunk_batch_size):
-        batch = {
-            key: value[start : start + chunk_batch_size].to(
-                model.device, dtype=model.dtype if value.is_floating_point() else None
-            )
-            for key, value in tensors.items()
-        }
-        with torch.inference_mode():
+        # Copied to the GPU only once it is ours, so that waiting requests hold no GPU memory.
+        with gpu(), torch.inference_mode():
+            batch = {
+                key: value[start : start + chunk_batch_size].to(
+                    model.device, dtype=model.dtype if value.is_floating_point() else None
+                )
+                for key, value in tensors.items()
+            }
             outputs.append(model.generate(**batch).cpu())
+            del batch
 
     # Right-pad the batches' token ids to the same length, then decode them all at once so the
     # processor joins the chunks exactly as without batching. Padding is a special token, skipped.
@@ -145,7 +154,7 @@ def split_on_silence(audio: np.ndarray) -> list[tuple[int, int]]:
 
 
 def transcribe_segments(
-    processor, model, audio: np.ndarray, language: str | None, chunk_batch_size: int
+    processor, model, audio: np.ndarray, language: str | None, chunk_batch_size: int, gpu=nullcontext
 ) -> list[dict]:
     """Transcribe the speech segments of 16 kHz mono samples: [{"start", "end", "text"}] in seconds.
 
@@ -158,7 +167,7 @@ def transcribe_segments(
     for start in range(0, len(by_length), chunk_batch_size):
         indexes = by_length[start : start + chunk_batch_size]
         batch = [audio[segments[i][0] : segments[i][1]] for i in indexes]
-        for i, text in zip(indexes, transcribe_batch(processor, model, batch, language, chunk_batch_size)):
+        for i, text in zip(indexes, transcribe_batch(processor, model, batch, language, chunk_batch_size, gpu)):
             texts[i] = text
     return [
         {"start": round(start / SAMPLING_RATE, 2), "end": round(end / SAMPLING_RATE, 2), "text": text}

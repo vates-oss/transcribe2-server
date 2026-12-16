@@ -4,7 +4,10 @@ Exposes POST /v1/audio/transcriptions (multipart: file, model, language,
 response_format) and GET /v1/models, as expected by OpenWebUI and OpenAI
 clients. response_format is json, text, or verbose_json for segments with
 timestamps, split on silences. All models are loaded at startup; the request's "model" field picks
-one. Only one request runs on the GPU at a time.
+one.
+
+One batch runs on the GPU at a time. Short requests (live captions, dictation) go first: a long
+request takes the GPU one batch at a time, and short ones waiting run between its batches.
 
 Environment variables:
   MODELS             comma-separated Hugging Face repos (default
@@ -13,8 +16,12 @@ Environment variables:
                      (e.g. cohere-transcribe-2.0-nano). The first one is used
                      when a request has no "model" field.
   DTYPE              float16 (default, the P100 has no bfloat16) or float32
-  CHUNK_BATCH_SIZE   chunks of 35 s transcribed at once (default 16, about
-                     9 minutes of audio); caps GPU memory on long audio
+  CHUNK_BATCH_SIZE   chunks of 35 s transcribed at once (default 4, about
+                     2 minutes of audio, about 2 s on the P100 with the 2B
+                     model); caps GPU memory on long audio, and how long a
+                     short request can wait behind a long one
+  PRIORITY_SECONDS   requests with at most this much audio go first
+                     (default 30)
   DEFAULT_LANGUAGE   language code, or "auto" (default), used when the request has none
   FORCE_LANGUAGE     if set, language code or "auto" used for every request,
                      whatever language it asks for (default unset). "auto"
@@ -28,13 +35,14 @@ import os
 import shutil
 import subprocess
 import tempfile
-import threading
 import time
+from contextlib import contextmanager
 
 import torch
 from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, UploadFile
 from fastapi.responses import PlainTextResponse
 
+from priority_lock import PriorityLock
 from transcription import SAMPLING_RATE, SUPPORTED_LANGUAGES, load_audio, load_model, transcribe, transcribe_segments
 
 MODEL_IDS = [
@@ -45,7 +53,8 @@ MODEL_IDS = [
     if m.strip()
 ]
 DTYPE = getattr(torch, os.environ.get("DTYPE", "float16"))
-CHUNK_BATCH_SIZE = int(os.environ.get("CHUNK_BATCH_SIZE", "16"))
+CHUNK_BATCH_SIZE = int(os.environ.get("CHUNK_BATCH_SIZE", "4"))
+PRIORITY_SECONDS = float(os.environ.get("PRIORITY_SECONDS", "30"))
 DEFAULT_LANGUAGE = os.environ.get("DEFAULT_LANGUAGE", "auto")
 FORCE_LANGUAGE = os.environ.get("FORCE_LANGUAGE", "").strip().lower() or None
 if FORCE_LANGUAGE and FORCE_LANGUAGE != "auto" and FORCE_LANGUAGE not in SUPPORTED_LANGUAGES:
@@ -64,16 +73,32 @@ for model_id in MODEL_IDS:
     models[model_id.split("/")[-1]] = load_model(model_id, DTYPE)
 DEFAULT_MODEL = MODEL_IDS[0].split("/")[-1]
 log.info(
-    "Model loaded: %s, %.2f GiB allocated, %d chunks per batch",
+    "Model loaded: %s, %.2f GiB allocated, %d chunks per batch, priority up to %g s of audio",
     ", ".join(models),
     torch.cuda.memory_allocated() / 2**30,
     CHUNK_BATCH_SIZE,
+    PRIORITY_SECONDS,
 )
 if FORCE_LANGUAGE:
     log.info("Language forced to %s for every request", FORCE_LANGUAGE)
 
-gpu_lock = threading.Lock()
+gpu_lock = PriorityLock()
 app = FastAPI(title="Cohere Transcribe 2.0")
+
+
+class GpuTurns:
+    """Takes the GPU lock around each batch of one request, and adds up the time spent waiting."""
+
+    def __init__(self, priority: int) -> None:
+        self.priority = priority
+        self.waited = 0.0
+
+    @contextmanager
+    def __call__(self):
+        asked = time.monotonic()
+        with gpu_lock.hold(self.priority):
+            self.waited += time.monotonic() - asked
+            yield
 
 
 def check_auth(authorization: str | None = Header(default=None)) -> None:
@@ -125,26 +150,29 @@ def transcriptions(
 
     duration = len(audio) / SAMPLING_RATE
     processor, model = models[model_name]
-    t0 = time.time()
-    with gpu_lock:
-        try:
-            if response_format == "verbose_json":
-                segments = transcribe_segments(processor, model, audio, lang, CHUNK_BATCH_SIZE)
-            else:
-                text = transcribe(processor, model, audio, lang, CHUNK_BATCH_SIZE)
-        except torch.cuda.OutOfMemoryError:
-            torch.cuda.empty_cache()
-            raise HTTPException(status_code=503, detail="Not enough GPU memory for this audio")
-    elapsed = time.time() - t0
+    long_request = duration > PRIORITY_SECONDS
+    gpu = GpuTurns(1 if long_request else 0)  # 0 goes first
+    t0 = time.monotonic()
+    try:
+        if response_format == "verbose_json":
+            segments = transcribe_segments(processor, model, audio, lang, CHUNK_BATCH_SIZE, gpu)
+        else:
+            text = transcribe(processor, model, audio, lang, CHUNK_BATCH_SIZE, gpu)
+    except torch.cuda.OutOfMemoryError:
+        torch.cuda.empty_cache()
+        raise HTTPException(status_code=503, detail="Not enough GPU memory for this audio")
+    elapsed = time.monotonic() - t0
 
     log.info(
-        "Transcribed %.1f s of audio with %s (language %s%s%s) in %.1f s",
+        "Transcribed %.1f s of audio with %s (language %s%s%s) in %.1f s, %.1f s of it waiting for the GPU%s",
         duration,
         model_name,
         lang or "auto",
         f", requested {language or 'none'}" if FORCE_LANGUAGE else "",
         f", {len(segments)} segments" if response_format == "verbose_json" else "",
         elapsed,
+        gpu.waited,
+        " (long request)" if long_request else "",
     )
     if response_format == "verbose_json":
         # The fields of OpenAI's verbose_json that this model can fill. "language" is the code

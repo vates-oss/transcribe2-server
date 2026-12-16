@@ -37,6 +37,8 @@ English and with automatic language detection; nano in French.
   described at the top of the file.
 - `transcription.py`: model loading, audio decoding and batched
   transcription, shared by the server and the test script.
+- `priority_lock.py`: the GPU lock, which serves short requests first (see
+  Sharing the GPU).
 - `compose.yml`: deployment on GPU 0, port 8010.
 - `Dockerfile`: Python 3.11, ffmpeg and the pinned Python packages. Runs the
   server by default.
@@ -150,8 +152,8 @@ it holds the key configured in OpenWebUI.
 Without `model`, the first model of `MODELS` is used (2B by default). An
 unknown model name returns a 404 listing the available ones.
 
-Only one transcription runs on the GPU at a time, whatever the model; the
-others wait. If the
+One batch runs on the GPU at a time, whatever the model, and short requests
+go first (see Sharing the GPU). If the
 request has no language, or an unsupported one, the model detects it
 (`DEFAULT_LANGUAGE=auto`). `fr-FR` is accepted as `fr`.
 
@@ -228,8 +230,7 @@ meeting, 46 min (2752 s).
 - **Live transcription from BBB**: both models fit, since bbb-livekit-stt
   sends segments of 12 s at most. 2B is more accurate and the default.
   Nano is worth it if many participants speak at the same time: the server
-  handles one request at a time, and bbb-livekit-stt drops a request after
-  30 s.
+  runs one batch at a time, and bbb-livekit-stt drops a request after 30 s.
 - **OpenWebUI dictation**: short clips, either model works; 2B is more
   accurate.
 - **Full recordings**: with batching, any length fits (46 min measured,
@@ -252,9 +253,9 @@ environment as `TRANSCRIBE2_API_KEY`.
   The auth cache can keep the old lists for 5 minutes.
 - Clients then use the gateway's URL with their
   LiteLLM key instead of `API_KEY`.
-- This server still runs one request at a time: a long file sent by anyone
-  delays the others, including live BBB captions, whose client gives up after
-  30 s. Rate limits on the LiteLLM teams keep that in check.
+- Short requests, such as live BBB captions, go first and wait at most one
+  batch behind a long file (see Sharing the GPU). Many short requests at once
+  still queue: rate limits on the LiteLLM teams keep that in check.
 
 ## Use from bbb-livekit-stt
 
@@ -306,17 +307,42 @@ the middle. By default `generate` would run on all chunks at once, which is
 why memory grew with the audio length in the measurements above.
 
 `transcription.py` runs the chunks in batches of `CHUNK_BATCH_SIZE` (default
-16, about 9 minutes of audio), then decodes all of them together, so the text
+4, about 2 minutes of audio), then decodes all of them together, so the text
 is the same as in one pass. Memory then depends on the batch size, not on the
 audio length: about 0.2 GiB per minute of a batch, so about 2 GiB on top of
 the weights with 16 chunks. A smaller batch uses less memory and can be a bit
-slower.
+slower. The default was 16 until short requests were given priority: smaller
+batches let them through sooner (see Sharing the GPU).
 
 Checked on CPU with nano, torch 2.14.1 and transformers 5.27.0: same text
 with batches of 1, 2 and all of the 7 chunks of a 203 s file. On the P100
 with 2B, the 46 min meeting that ran out of memory in one pass is
 transcribed in batches of 16 chunks with a peak of 5.78 GiB (see Performance
 on the P100), and its first 10 minutes match the one-pass transcript.
+
+## Sharing the GPU
+
+Live captions (bbb-livekit-stt gives up after 30 s), OpenWebUI dictation and
+long files (recordings, uploads) share the GPU. One batch runs at a time,
+and the GPU lock (`priority_lock.py`) is taken per batch, not per request:
+
+- A request with at most `PRIORITY_SECONDS` of audio (default 30) is short.
+  Short requests go before long ones, in order of arrival.
+- A long request takes the lock again for each batch of `CHUNK_BATCH_SIZE`
+  chunks, behind the requests already waiting. A short request therefore
+  waits at most one batch: about 2 s with 4 chunks on the P100 with 2B
+  (RTFx about 70), instead of the whole file (41 s for the 46 min meeting).
+  Two long requests take turns batch by batch.
+- Decoding the audio and preparing the features run outside the lock, and a
+  waiting request holds no GPU memory.
+- The log line of each request gives the time it spent waiting for the GPU,
+  and marks long requests.
+
+Checked on CPU with nano: an 8 s request sent while a 203 s `verbose_json`
+request was running waited 1.1 s (one batch) and answered in 2.0 s, instead
+of waiting for the whole long request (16 s). The cost of batches of 4
+instead of 16 on long files has not been measured on the P100 yet: run
+`test_transcribe.py` with both sizes on a long file.
 
 ## Dependencies
 

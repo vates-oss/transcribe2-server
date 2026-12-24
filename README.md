@@ -1,9 +1,10 @@
-# Transcribe2: transcription server for OpenWebUI
+# transcribe2: OpenAI-compatible server for Cohere Transcribe 2.0
 
 OpenAI-compatible HTTP server (`/v1/audio/transcriptions`) for Cohere
 Transcribe 2.0 speech recognition models (14 languages including French,
-Apache 2.0). It is the speech-to-text engine of OpenWebUI, used to dictate
-messages to LLMs.
+Apache 2.0). It serves OpenWebUI dictation, live BigBlueButton captions
+through [bbb-livekit-stt](https://github.com/bigbluebutton/bbb-livekit-stt),
+and transcription of whole recordings, on one or several GPUs.
 
 Both models are loaded at startup; the request's `model` field picks one:
 
@@ -16,9 +17,10 @@ Both models are loaded at startup; the request's `model` field picks one:
 especially when speakers switch languages, and about 3 times faster on the
 P100 (see Performance on the P100).
 
-Developed and tested on Tesla P100 16 GiB GPUs, port 8010, on the GPUs
-listed in `GPUS` (GPU 0 by default, see Several GPUs). Validated in float16: 2B in French, in
-English and with automatic language detection; nano in French.
+Developed and tested on Tesla P100 16 GiB GPUs, which shape several choices
+below. Listens on port 8010, on the GPUs listed in `GPUS` (GPU 0 by default,
+see Several GPUs). Validated in float16: 2B in French, in English and with
+automatic language detection; nano in French.
 
 ## Tesla P100 constraints (sm_60)
 
@@ -90,7 +92,7 @@ To get test audio:
 
 - Record yourself:
   `arecord -f S16_LE -r 16000 -c 1 -d 30 test.wav`
-- Extract the audio of a BBB recording, on the BBB server:
+- Extract the audio of a BigBlueButton recording, on the BBB server:
   `ffmpeg -i /var/bigbluebutton/published/presentation/<id>/video/webcams.webm -ac 1 -ar 16000 -t 120 test.wav`
 
 ### 3. Start the server
@@ -123,11 +125,10 @@ curl -sS http://localhost:8010/v1/audio/transcriptions \
 - API Key: the value of `API_KEY` in `.env`
 - STT Model: `cohere-transcribe-2.0`, or `cohere-transcribe-2.0-nano`
 
-This setting applies to all OpenWebUI users and replaces the previous STT
-engine. To go through LiteLLM instead (see Behind LiteLLM), use
-the gateway's URL and a LiteLLM key
-allowed to use the model, preferably a key dedicated to dictation rather than
-the one OpenWebUI uses for chat models.
+This setting applies to all OpenWebUI users. To go through LiteLLM instead
+(see Behind LiteLLM), use the gateway's URL and a LiteLLM key allowed to use
+the model, preferably a key dedicated to dictation rather than the one
+OpenWebUI uses for chat models.
 
 ## Updating
 
@@ -245,12 +246,23 @@ meeting, 46 min (2752 s).
 
 ## Behind LiteLLM
 
-The server can also be reached through a LiteLLM gateway, which is the recommended entry point for
-clients: one URL, one virtual key per client, usage tracking. The models are
-declared in the LiteLLM configuration
-(`cohere-transcribe-2.0` and `cohere-transcribe-2.0-nano`, mode
-`audio_transcription`, timeout 600 s), with this server's `API_KEY` in its
-environment as `TRANSCRIBE2_API_KEY`.
+A [LiteLLM](https://docs.litellm.ai/) gateway in front of the server gives
+clients one URL, one virtual key each, and usage tracking. Declare both
+models in its configuration, with this server's `API_KEY` in its
+environment, for example:
+
+```yaml
+model_list:
+  - model_name: cohere-transcribe-2.0
+    litellm_params:
+      model: openai/cohere-transcribe-2.0
+      api_base: http://<server IP>:8010/v1
+      api_key: os.environ/TRANSCRIBE2_API_KEY
+      timeout: 600
+    model_info:
+      mode: audio_transcription
+  # Same for cohere-transcribe-2.0-nano
+```
 
 - Tested: `response_format=verbose_json` goes through LiteLLM unchanged
   (segments with `start` and `end`), and so do `language` and BBB's `.webm`
@@ -258,8 +270,8 @@ environment as `TRANSCRIBE2_API_KEY`.
 - Access is granted in LiteLLM's admin UI (`/ui`, admin role needed): add the
   models to the team, then to the virtual keys with a restricted model list.
   The auth cache can keep the old lists for 5 minutes.
-- Clients then use the gateway's URL with their
-  LiteLLM key instead of `API_KEY`.
+- Clients then use the gateway's URL with their LiteLLM key instead of
+  `API_KEY`.
 - Short requests, such as live BBB captions, go first and wait at most one
   batch behind a long file (see Sharing the GPUs). Many short requests at once
   still queue: rate limits on the LiteLLM teams keep that in check.
@@ -406,3 +418,7 @@ support the P100.
 - No diarization: `verbose_json` timestamps segments, not speakers. In BBB,
   transcribe each participant's microphone track separately instead.
 - Timestamps are per segment, not per word.
+
+## License
+
+MIT, see `LICENSE`. The Cohere Transcribe 2.0 models are under Apache 2.0.

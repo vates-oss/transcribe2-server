@@ -37,7 +37,7 @@ duration = len(audio) / SAMPLING_RATE
 
 torch.cuda.synchronize()
 t0 = time.time()
-text = transcribe(processor, model, audio, language, chunk_batch_size)
+text = transcribe(processor, [model], audio, language, chunk_batch_size)
 torch.cuda.synchronize()
 elapsed = time.time() - t0
 

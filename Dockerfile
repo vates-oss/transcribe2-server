@@ -10,6 +10,6 @@ WORKDIR /app
 COPY requirements.txt ./
 RUN pip install --no-cache-dir --require-hashes -r requirements.txt
 
-COPY priority_lock.py transcription.py server.py test_transcribe.py ./
+COPY gpu_pool.py transcription.py server.py test_transcribe.py ./
 EXPOSE 8000
 CMD ["uvicorn", "server:app", "--host", "0.0.0.0", "--port", "8000"]

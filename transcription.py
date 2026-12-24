@@ -10,11 +10,15 @@ memory, then decodes them together as the processor would.
 into segments of at most 30 s, transcribes them in batches, and returns each
 segment's start, end and text.
 
-Both take an optional `gpu` argument: a function returning a context manager,
-entered around each batch. The server passes one that holds its GPU lock, so
-that other requests can run between the batches of a long one.
+Both take `replicas`, the same model loaded on each GPU, and an optional `gpu`
+argument: a function returning a context manager, entered around each batch,
+that yields the index of the replica to run it on. The server passes one that
+takes a GPU from its pool, so that other requests can run between the batches
+of a long one. With several replicas, the batches of one call run in parallel,
+one thread per replica.
 """
 import subprocess
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 
 import numpy as np
@@ -30,12 +34,34 @@ MODEL_ALIASES = {
 }
 
 
-def load_model(model_id: str, dtype: torch.dtype) -> tuple:
-    """Load a processor and its model on the GPU. `model_id` can be an alias of MODEL_ALIASES."""
+def load_model(model_id: str, dtype: torch.dtype, device: str = "cuda") -> tuple:
+    """Load a processor and its model on a GPU. `model_id` can be an alias of MODEL_ALIASES."""
     model_id = MODEL_ALIASES.get(model_id, model_id)
     processor = AutoProcessor.from_pretrained(model_id)
-    model = AutoModelForSpeechSeq2Seq.from_pretrained(model_id, dtype=dtype).to("cuda").eval()
+    model = AutoModelForSpeechSeq2Seq.from_pretrained(model_id, dtype=dtype).to(device).eval()
     return processor, model
+
+
+def first_gpu():
+    """The default `gpu` argument: every batch runs on the first replica."""
+    return nullcontext(0)
+
+
+def run_parallel(jobs: list, workers: int) -> list:
+    """Run functions without arguments on up to `workers` threads, and return their results in order.
+
+    If one raises, those not started yet are cancelled and the exception is raised.
+    """
+    if workers <= 1 or len(jobs) <= 1:
+        return [job() for job in jobs]
+    with ThreadPoolExecutor(max_workers=min(workers, len(jobs))) as executor:
+        futures = [executor.submit(job) for job in jobs]
+        try:
+            return [future.result() for future in futures]
+        except BaseException:
+            for future in futures:
+                future.cancel()
+            raise
 
 
 def load_audio(path: str) -> np.ndarray:
@@ -58,17 +84,17 @@ def load_audio(path: str) -> np.ndarray:
 
 
 def transcribe(
-    processor, model, audio: np.ndarray, language: str | None, chunk_batch_size: int, gpu=nullcontext
+    processor, replicas: list, audio: np.ndarray, language: str | None, chunk_batch_size: int, gpu=first_gpu
 ) -> str:
     """Transcribe 16 kHz mono samples, running at most `chunk_batch_size` chunks of 35 s at a time.
 
     `language=None` lets the model detect the language.
     """
-    return transcribe_batch(processor, model, [audio], language, chunk_batch_size, gpu)[0]
+    return transcribe_batch(processor, replicas, [audio], language, chunk_batch_size, gpu)[0]
 
 
 def transcribe_batch(
-    processor, model, audios: list[np.ndarray], language: str | None, chunk_batch_size: int, gpu=nullcontext
+    processor, replicas: list, audios: list[np.ndarray], language: str | None, chunk_batch_size: int, gpu=first_gpu
 ) -> list[str]:
     """Transcribe several audios, one text each, running at most `chunk_batch_size` chunks at a time."""
     inputs = processor.apply_transcription_request(audios, language=language)
@@ -81,22 +107,27 @@ def transcribe_batch(
         if value.shape[0] != num_chunks:
             raise ValueError(f"Unexpected processor output {key!r}: {value.shape[0]} rows for {num_chunks} chunks")
 
-    outputs = []
-    for start in range(0, num_chunks, chunk_batch_size):
-        # Copied to the GPU only once it is ours, so that waiting requests hold no GPU memory.
-        with gpu(), torch.inference_mode():
+    def run(start: int) -> torch.Tensor:
+        # Copied to a GPU only once it is ours, so that waiting requests hold no GPU memory.
+        with gpu() as index, torch.inference_mode():
+            model = replicas[index]
             batch = {
                 key: value[start : start + chunk_batch_size].to(
                     model.device, dtype=model.dtype if value.is_floating_point() else None
                 )
                 for key, value in tensors.items()
             }
-            outputs.append(model.generate(**batch).cpu())
+            output = model.generate(**batch).cpu()
             del batch
+            return output
+
+    outputs = run_parallel(
+        [lambda start=start: run(start) for start in range(0, num_chunks, chunk_batch_size)], len(replicas)
+    )
 
     # Right-pad the batches' token ids to the same length, then decode them all at once so the
     # processor joins the chunks exactly as without batching. Padding is a special token, skipped.
-    pad_token_id = model.generation_config.pad_token_id
+    pad_token_id = replicas[0].generation_config.pad_token_id
     max_length = max(output.shape[1] for output in outputs)
     token_ids = torch.cat([F.pad(output, (0, max_length - output.shape[1]), value=pad_token_id) for output in outputs])
     return processor.decode(token_ids, skip_special_tokens=True, audio_chunk_index=audio_chunk_index)
@@ -154,20 +185,26 @@ def split_on_silence(audio: np.ndarray) -> list[tuple[int, int]]:
 
 
 def transcribe_segments(
-    processor, model, audio: np.ndarray, language: str | None, chunk_batch_size: int, gpu=nullcontext
+    processor, replicas: list, audio: np.ndarray, language: str | None, chunk_batch_size: int, gpu=first_gpu
 ) -> list[dict]:
     """Transcribe the speech segments of 16 kHz mono samples: [{"start", "end", "text"}] in seconds.
 
-    Segments of similar length are batched together, which keeps padding low. Segments the model
-    returns no text for are left out.
+    Segments of similar length are batched together, which keeps padding low; batches run in
+    parallel on the replicas. Segments the model returns no text for are left out.
     """
     segments = split_on_silence(audio)
     by_length = sorted(range(len(segments)), key=lambda i: segments[i][1] - segments[i][0])
-    texts = [""] * len(segments)
-    for start in range(0, len(by_length), chunk_batch_size):
-        indexes = by_length[start : start + chunk_batch_size]
+    groups = [by_length[start : start + chunk_batch_size] for start in range(0, len(by_length), chunk_batch_size)]
+
+    def run(indexes: list[int]) -> list[str]:
         batch = [audio[segments[i][0] : segments[i][1]] for i in indexes]
-        for i, text in zip(indexes, transcribe_batch(processor, model, batch, language, chunk_batch_size, gpu)):
+        # Segments of at most 30 s are one chunk each, so a group is a single batch: no nested threads.
+        return transcribe_batch(processor, replicas, batch, language, chunk_batch_size, gpu)
+
+    texts = [""] * len(segments)
+    results = run_parallel([lambda indexes=indexes: run(indexes) for indexes in groups], len(replicas))
+    for indexes, group_texts in zip(groups, results):
+        for i, text in zip(indexes, group_texts):
             texts[i] = text
     return [
         {"start": round(start / SAMPLING_RATE, 2), "end": round(end / SAMPLING_RATE, 2), "text": text}

@@ -6,8 +6,9 @@ clients. response_format is json, text, or verbose_json for segments with
 timestamps, split on silences. All models are loaded at startup; the request's "model" field picks
 one.
 
-One batch runs on the GPU at a time. Short requests (live captions, dictation) go first: a long
-request takes the GPU one batch at a time, and short ones waiting run between its batches.
+Every model is loaded on every GPU the container sees, and one batch runs on a GPU at a time.
+Short requests (live captions, dictation) go first: a long request takes a GPU one batch at a
+time, its batches spread over the free GPUs, and short ones waiting run between its batches.
 
 Environment variables:
   MODELS             comma-separated Hugging Face repos (default
@@ -29,12 +30,15 @@ Environment variables:
                      such as bbb-livekit-stt with a forced BBB locale, always
                      sends one.
   API_KEY            if set, requires "Authorization: Bearer <API_KEY>"
+  CUDA_VISIBLE_DEVICES  the GPUs to use (set from GPUS in .env by compose.yml);
+                     with CUDA_DEVICE_ORDER=PCI_BUS_ID, its ids are those of nvidia-smi
 """
 import logging
 import os
 import shutil
 import subprocess
 import tempfile
+import threading
 import time
 from contextlib import contextmanager
 
@@ -42,7 +46,7 @@ import torch
 from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, UploadFile
 from fastapi.responses import PlainTextResponse
 
-from priority_lock import PriorityLock
+from gpu_pool import GpuPool
 from transcription import SAMPLING_RATE, SUPPORTED_LANGUAGES, load_audio, load_model, transcribe, transcribe_segments
 
 MODEL_IDS = [
@@ -66,39 +70,57 @@ API_KEY = os.environ.get("API_KEY") or None
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger("transcribe2")
 
-# Served name -> (processor, model)
+NUM_GPUS = torch.cuda.device_count()
+if NUM_GPUS == 0:
+    raise SystemExit("No GPU visible: check GPUS in .env and the GPU reservation in compose.yml")
+# nvidia-smi ids of cuda:0..n-1 for the logs, when CUDA_VISIBLE_DEVICES lists them.
+_visible = [d.strip() for d in os.environ.get("CUDA_VISIBLE_DEVICES", "").split(",") if d.strip()]
+GPU_NAMES = _visible if len(_visible) == NUM_GPUS else [str(i) for i in range(NUM_GPUS)]
+
+# Served name -> (processor, [model on cuda:0, model on cuda:1...])
 models: dict[str, tuple] = {}
 for model_id in MODEL_IDS:
-    log.info("Loading %s as %s", model_id, DTYPE)
-    models[model_id.split("/")[-1]] = load_model(model_id, DTYPE)
+    log.info("Loading %s as %s on GPU %s", model_id, DTYPE, ", ".join(GPU_NAMES))
+    replicas = []
+    for index in range(NUM_GPUS):
+        processor, model = load_model(model_id, DTYPE, f"cuda:{index}")
+        replicas.append(model)
+    models[model_id.split("/")[-1]] = (processor, replicas)
 DEFAULT_MODEL = MODEL_IDS[0].split("/")[-1]
 log.info(
-    "Model loaded: %s, %.2f GiB allocated, %d chunks per batch, priority up to %g s of audio",
+    "Model loaded: %s; allocated per GPU: %s; %d chunks per batch, priority up to %g s of audio",
     ", ".join(models),
-    torch.cuda.memory_allocated() / 2**30,
+    ", ".join(f"{name} {torch.cuda.memory_allocated(i) / 2**30:.2f} GiB" for i, name in enumerate(GPU_NAMES)),
     CHUNK_BATCH_SIZE,
     PRIORITY_SECONDS,
 )
 if FORCE_LANGUAGE:
     log.info("Language forced to %s for every request", FORCE_LANGUAGE)
 
-gpu_lock = PriorityLock()
+gpu_pool = GpuPool(NUM_GPUS)
 app = FastAPI(title="Cohere Transcribe 2.0")
 
 
 class GpuTurns:
-    """Takes the GPU lock around each batch of one request, and adds up the time spent waiting."""
+    """Takes a GPU from the pool around each batch of one request, and notes the wait and the GPUs used.
+
+    Batches of one request may run in parallel threads, so `waited` adds up the waits of all of them.
+    """
 
     def __init__(self, priority: int) -> None:
         self.priority = priority
         self.waited = 0.0
+        self.used: set[int] = set()
+        self._lock = threading.Lock()
 
     @contextmanager
     def __call__(self):
         asked = time.monotonic()
-        with gpu_lock.hold(self.priority):
-            self.waited += time.monotonic() - asked
-            yield
+        with gpu_pool.hold(self.priority) as index:
+            with self._lock:
+                self.waited += time.monotonic() - asked
+                self.used.add(index)
+            yield index
 
 
 def check_auth(authorization: str | None = Header(default=None)) -> None:
@@ -149,28 +171,31 @@ def transcriptions(
             raise HTTPException(status_code=400, detail=f"Unreadable audio: {e.stderr.decode(errors='replace')[-500:]}")
 
     duration = len(audio) / SAMPLING_RATE
-    processor, model = models[model_name]
+    processor, replicas = models[model_name]
     long_request = duration > PRIORITY_SECONDS
     gpu = GpuTurns(1 if long_request else 0)  # 0 goes first
     t0 = time.monotonic()
     try:
         if response_format == "verbose_json":
-            segments = transcribe_segments(processor, model, audio, lang, CHUNK_BATCH_SIZE, gpu)
+            segments = transcribe_segments(processor, replicas, audio, lang, CHUNK_BATCH_SIZE, gpu)
         else:
-            text = transcribe(processor, model, audio, lang, CHUNK_BATCH_SIZE, gpu)
+            text = transcribe(processor, replicas, audio, lang, CHUNK_BATCH_SIZE, gpu)
     except torch.cuda.OutOfMemoryError:
-        torch.cuda.empty_cache()
+        for index in gpu.used:
+            with torch.cuda.device(index):
+                torch.cuda.empty_cache()
         raise HTTPException(status_code=503, detail="Not enough GPU memory for this audio")
     elapsed = time.monotonic() - t0
 
     log.info(
-        "Transcribed %.1f s of audio with %s (language %s%s%s) in %.1f s, %.1f s of it waiting for the GPU%s",
+        "Transcribed %.1f s of audio with %s (language %s%s%s) in %.1f s on GPU %s, %.1f s waiting for a GPU%s",
         duration,
         model_name,
         lang or "auto",
         f", requested {language or 'none'}" if FORCE_LANGUAGE else "",
         f", {len(segments)} segments" if response_format == "verbose_json" else "",
         elapsed,
+        ", ".join(GPU_NAMES[i] for i in sorted(gpu.used)) or "none",
         gpu.waited,
         " (long request)" if long_request else "",
     )

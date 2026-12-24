@@ -16,7 +16,8 @@ Both models are loaded at startup; the request's `model` field picks one:
 especially when speakers switch languages, and about 3 times faster on the
 P100 (see Performance on the P100).
 
-Developed and tested on a Tesla P100 16 GiB GPU, port 8010. Validated in float16: 2B in French, in
+Developed and tested on Tesla P100 16 GiB GPUs, port 8010, on the GPUs
+listed in `GPUS` (GPU 0 by default, see Several GPUs). Validated in float16: 2B in French, in
 English and with automatic language detection; nano in French.
 
 ## Tesla P100 constraints (sm_60)
@@ -37,9 +38,9 @@ English and with automatic language detection; nano in French.
   described at the top of the file.
 - `transcription.py`: model loading, audio decoding and batched
   transcription, shared by the server and the test script.
-- `priority_lock.py`: the GPU lock, which serves short requests first (see
-  Sharing the GPU).
-- `compose.yml`: deployment on GPU 0, port 8010.
+- `gpu_pool.py`: the pool of GPUs, which serves short requests first (see
+  Sharing the GPUs).
+- `compose.yml`: deployment on the GPUs of `GPUS` (default 0), port 8010.
 - `Dockerfile`: Python 3.11, ffmpeg and the pinned Python packages. Runs the
   server by default.
 - `requirements.in`: direct Python dependencies, pinned.
@@ -51,11 +52,14 @@ English and with automatic language detection; nano in French.
 
 Clone this repository on the GPU server, then, from its folder:
 
-### 1. Check the GPU
+### 1. Check the GPUs
 
 ```bash
-nvidia-smi -i 0
+nvidia-smi
 ```
+
+Pick GPUs with about 7 GiB free each: both models in float16 (5.2 GiB) and
+one batch (about 1 GiB with 4 chunks).
 
 ### 2. Validate the model on the GPU
 
@@ -94,6 +98,7 @@ To get test audio:
 ```bash
 docker volume create hf-cache   # already done if step 2 ran
 echo "API_KEY=$(openssl rand -hex 24)" > .env
+echo "GPUS=0" >> .env   # nvidia-smi ids, comma-separated (see Several GPUs)
 docker compose up -d --build
 docker compose logs -f   # wait for "Model loaded"
 ```
@@ -152,8 +157,8 @@ it holds the key configured in OpenWebUI.
 Without `model`, the first model of `MODELS` is used (2B by default). An
 unknown model name returns a 404 listing the available ones.
 
-One batch runs on the GPU at a time, whatever the model, and short requests
-go first (see Sharing the GPU). If the
+One batch runs on each GPU at a time, whatever the model, and short requests
+go first (see Sharing the GPUs). If the
 request has no language, or an unsupported one, the model detects it
 (`DEFAULT_LANGUAGE=auto`). `fr-FR` is accepted as `fr`.
 
@@ -256,7 +261,7 @@ environment as `TRANSCRIBE2_API_KEY`.
 - Clients then use the gateway's URL with their
   LiteLLM key instead of `API_KEY`.
 - Short requests, such as live BBB captions, go first and wait at most one
-  batch behind a long file (see Sharing the GPU). Many short requests at once
+  batch behind a long file (see Sharing the GPUs). Many short requests at once
   still queue: rate limits on the LiteLLM teams keep that in check.
 
 ## Use from bbb-livekit-stt
@@ -314,7 +319,7 @@ is the same as in one pass. Memory then depends on the batch size, not on the
 audio length: about 0.2 GiB per minute of a batch, so about 2 GiB on top of
 the weights with 16 chunks. A smaller batch uses less memory and can be a bit
 slower. The default was 16 until short requests were given priority: smaller
-batches let them through sooner (see Sharing the GPU).
+batches let them through sooner (see Sharing the GPUs).
 
 Checked on CPU with nano, torch 2.14.1 and transformers 5.27.0: same text
 with batches of 1, 2 and all of the 7 chunks of a 203 s file. On the P100
@@ -322,23 +327,42 @@ with 2B, the 46 min meeting that ran out of memory in one pass is
 transcribed in batches of 16 chunks with a peak of 5.78 GiB (see Performance
 on the P100), and its first 10 minutes match the one-pass transcript.
 
-## Sharing the GPU
+## Sharing the GPUs
 
 Live captions (bbb-livekit-stt gives up after 30 s), OpenWebUI dictation and
-long files (recordings, uploads) share the GPU. One batch runs at a time,
-and the GPU lock (`priority_lock.py`) is taken per batch, not per request:
+long files (recordings, uploads) share the GPUs. One batch runs on a GPU at a
+time, and a GPU is taken from the pool (`gpu_pool.py`) per batch, not per
+request:
 
 - A request with at most `PRIORITY_SECONDS` of audio (default 30) is short.
   Short requests go before long ones, in order of arrival.
-- A long request takes the lock again for each batch of `CHUNK_BATCH_SIZE`
-  chunks, behind the requests already waiting. A short request therefore
-  waits at most one batch: about 3 s with 4 chunks on the P100 with 2B,
-  instead of the whole file (1 min for the 46 min meeting).
-  Two long requests take turns batch by batch.
-- Decoding the audio and preparing the features run outside the lock, and a
+- A long request takes a GPU again for each batch of `CHUNK_BATCH_SIZE`
+  chunks, behind the requests already waiting. When every GPU is busy, a
+  short request therefore waits at most one batch: about 3 s with 4 chunks
+  on the P100 with 2B, instead of the whole file (1 min for the 46 min
+  meeting). Long requests take turns batch by batch.
+- Decoding the audio and preparing the features run outside the pool, and a
   waiting request holds no GPU memory.
-- The log line of each request gives the time it spent waiting for the GPU,
-  and marks long requests.
+- The log line of each request gives the GPUs its batches ran on, the time
+  they spent waiting for a GPU (added up over its batches), and marks long
+  requests.
+
+### Several GPUs
+
+`GPUS` in `.env` lists the GPUs to use, as `nvidia-smi` numbers them
+(`GPUS=4,5,6,7`; default 0). `compose.yml` reserves all GPUs for the
+container and passes `GPUS` as `CUDA_VISIBLE_DEVICES`, with
+`CUDA_DEVICE_ORDER=PCI_BUS_ID` so that the numbers match `nvidia-smi`. To
+change them, edit `.env` and run `docker compose up -d`.
+
+- Every model is loaded on every listed GPU (check each has about 7 GiB
+  free, see Check the GPUs). The startup log gives the memory used on each.
+- A batch runs on whichever GPU is free. The batches of one long request run
+  in parallel, one per GPU, so a recording is transcribed up to n times
+  faster with n GPUs, and a short request gets a GPU at once unless they are
+  all busy.
+- No GPU is set aside for live captions: a GPU kept for them would sit idle
+  most of the time, while recordings could use it.
 
 Checked on CPU with nano: an 8 s request sent while a 203 s `verbose_json`
 request was running waited 1.1 s (one batch) and answered in 2.0 s, instead

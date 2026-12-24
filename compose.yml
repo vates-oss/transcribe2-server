@@ -14,6 +14,9 @@ services:
       # to always let the model detect the language.
       FORCE_LANGUAGE: ${FORCE_LANGUAGE:-}
       API_KEY: ${API_KEY:?Set API_KEY in .env}
+      # GPUs to use, as nvidia-smi numbers them (e.g. GPUS=4,5,6,7 in .env).
+      CUDA_VISIBLE_DEVICES: ${GPUS:-0}
+      CUDA_DEVICE_ORDER: PCI_BUS_ID
     volumes:
       - hf-cache:/root/.cache/huggingface
     deploy:
@@ -21,7 +24,8 @@ services:
         reservations:
           devices:
             - driver: nvidia
-              device_ids: ["0"]
+              # All GPUs are reserved; CUDA_VISIBLE_DEVICES picks those used.
+              count: all
               capabilities: [gpu]
 
 volumes:

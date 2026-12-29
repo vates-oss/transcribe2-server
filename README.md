@@ -49,6 +49,8 @@ automatic language detection; nano in French.
 - `requirements.txt`: every Python package with its exact version and hashes,
   generated from `requirements.in` (see Dependencies).
 - `test_transcribe.py`: tests a model alone on an audio file.
+- `.github/workflows/docker-image.yml`: publishes the Docker image on version
+  tags (see Releases).
 
 ## Installation
 
@@ -412,6 +414,28 @@ uv pip compile requirements.in -o requirements.txt \
 
 torch must stay on a release with a cu126 build: newer CUDA builds no longer
 support the P100.
+
+## Releases
+
+Pushing a version tag to GitHub builds the image and publishes it on
+`ghcr.io`, under the name of the GitHub repository:
+
+```bash
+git tag v1.0.0
+git push <GitHub remote> v1.0.0
+```
+
+`v1.0.0` gives the image tags `1.0.0`, `1.0` and `latest`. A pre-release such
+as `v1.1.0-rc.1` only gives `1.1.0-rc.1`. The model weights are not in the
+image: they are downloaded at the first start.
+
+To run a published image instead of building it, from this folder:
+
+```bash
+docker pull ghcr.io/<owner>/<repository>:1.0.0
+docker tag ghcr.io/<owner>/<repository>:1.0.0 transcribe2
+docker compose up -d --no-build
+```
 
 ## Limitations
 
